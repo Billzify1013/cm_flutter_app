@@ -28,6 +28,13 @@ class ApiService {
 
     _dio.interceptors.add(InterceptorsWrapper(
       onRequest: (options, handler) async {
+        // FIX 1: Login jaisi auth call par purana token MAT bhejo.
+        // Django expired token header me dekhte hi 401 de deta hai,
+        // password sahi hone par bhi. (verified: code "token_not_valid")
+        if (options.extra[_noAuthFlag] == true) {
+          handler.next(options);
+          return;
+        }
         final token = await getAccessToken();
         if (token != null && token.isNotEmpty) {
           options.headers['Authorization'] = 'Bearer $token';
@@ -35,23 +42,34 @@ class ApiService {
         handler.next(options);
       },
       onError: (e, handler) async {
-        if (e.response?.statusCode == 401) {
-          final newAccess = await _tryRefresh();
-          if (newAccess != null) {
+        // FIX 2: Login ke 401 par refresh mat chalao.
+        final isAuthCall = e.requestOptions.extra[_noAuthFlag] == true;
+        if (e.response?.statusCode == 401 && !isAuthCall) {
+          final r = await _tryRefresh();
+          if (r.access != null) {
             final req = e.requestOptions;
-            req.headers['Authorization'] = 'Bearer $newAccess';
+            req.headers['Authorization'] = 'Bearer ${r.access}';
             try {
               final clone = await _dio.fetch(req);
               return handler.resolve(clone);
             } catch (_) {
               return handler.next(e);
             }
+          } else if (r.rejected) {
+            // Server ne refresh token ko REJECT kiya -> session sach me dead.
+            // Mara hua token hata do, warna har agli call (login bhi) fail hoti rahegi.
+            // Note: timeout / no internet / 500 par rejected=false rehta hai,
+            // to us case me kuch nahi hatega.
+            await clearTokens();
           }
         }
         handler.next(e);
       },
     ));
   }
+
+  // Auth calls ko mark karne ke liye (login). Path string par depend nahi.
+  static const String _noAuthFlag = 'bz_no_auth';
 
   Future<List<int>> getBytes(String path, {Map<String, dynamic>? query}) async {
     final res = await _dio.get(
@@ -95,7 +113,16 @@ class ApiService {
 
   Future<String?> getAccessToken() => _storage.read(key: 'access');
   Future<String?> getUserId() => _storage.read(key: 'user_id');
-  Future<void> clearTokens() => _storage.deleteAll();
+
+  // FIX 3: deleteAll() poora secure storage box wipe karta tha (doosra
+  // data bhi). Ab sirf apni hi keys hatti hain. Behaviour wahi.
+  Future<void> clearTokens() async {
+    await _storage.delete(key: 'access');
+    await _storage.delete(key: 'refresh');
+    await _storage.delete(key: 'user_id');
+    await _storage.delete(key: 'is_subuser');
+    await _storage.delete(key: 'session_expiry');
+  }
 
   // Session khatam? (roz raat 12 baje ke baad)
   Future<bool> isSessionExpired() async {
@@ -117,29 +144,42 @@ class ApiService {
     return true;
   }
 
-  Future<String?> _tryRefresh() async {
+  /// access  = naya access token, ya null
+  /// rejected = server ne refresh token ko saaf reject kiya (400/401).
+  ///            Network / timeout / 500 par ye false rehta hai.
+  Future<({String? access, bool rejected})> _tryRefresh() async {
     try {
       final refresh = await _storage.read(key: 'refresh');
-      if (refresh == null || refresh.isEmpty) return null;
+      if (refresh == null || refresh.isEmpty) {
+        return (access: null, rejected: true);
+      }
       final res = await _rawDio
           .post(AppConfig.tokenRefresh, data: {'refresh': refresh});
       final newAccess = res.data['access'] as String?;
       if (newAccess != null) {
         await _storage.write(key: 'access', value: newAccess);
-        return newAccess;
+        return (access: newAccess, rejected: false);
       }
-      return null;
+      return (access: null, rejected: true);
+    } on DioException catch (e) {
+      final code = e.response?.statusCode;
+      return (access: null, rejected: code == 400 || code == 401);
     } catch (_) {
-      return null;
+      return (access: null, rejected: false);
     }
   }
 
   // ---------------- Auth ----------------
   Future<Response> login(String username, String password) async {
-    final res = await _dio.post(AppConfig.login, data: {
-      'username': username,
-      'password': password,
-    });
+    final res = await _dio.post(
+      AppConfig.login,
+      data: {
+        'username': username,
+        'password': password,
+      },
+      // FIX 1: is request par purana Authorization header mat lagao
+      options: Options(extra: {_noAuthFlag: true}),
+    );
     final data = res.data as Map<String, dynamic>;
     await saveTokens(
       access: data['access'] as String,
@@ -185,5 +225,3 @@ class ApiService {
     );
   }
 }
-
-
